@@ -1,0 +1,13 @@
+[project]
+name = "beit-alkhala-nursery"
+version = "1.0.0"
+description = "تطبيق إدارة حضانة بيت الخالة"
+requires-python = ">=3.10"
+dependencies = [
+    "flet",
+    "openpyxl",
+]
+
+[tool.flet]
+org = "com.beitalkhala"
+product = "حضانة بيت الخالة"
