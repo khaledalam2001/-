@@ -11,6 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
 NURSERY_NAME = "حضانة بيت الخالة"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def get_db_path() -> str:
@@ -168,7 +169,6 @@ def format_whatsapp_phone(phone: str) -> str:
         return ""
     if digits.startswith("00"):
         digits = digits[2:]
-    # تحويل الأرقام المصرية المحلية (01xxxxxxxxx) إلى الصيغة الدولية (201xxxxxxxxx)
     if digits.startswith("01") and len(digits) == 11:
         digits = "2" + digits
     return digits
@@ -226,7 +226,6 @@ def restore_db_from_file(backup_path: str):
     if not backup_path or not os.path.isfile(backup_path):
         raise ValueError("ملف النسخة الاحتياطية غير موجود")
 
-    # التحقق من أن الملف قاعدة بيانات صالحة وتخص التطبيق
     test_conn = sqlite3.connect(backup_path)
     cur = test_conn.cursor()
     cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -236,7 +235,6 @@ def restore_db_from_file(backup_path: str):
     if "logs" not in tables and "active_children" not in tables:
         raise ValueError("الملف المختار ليس نسخة احتياطية صالحة لبرنامج الحضانة")
 
-    # أخذ نسخة أمان تلقائية قبل الاستعادة
     try:
         safety_name = f"auto_before_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
         safety_dir = os.path.dirname(os.path.abspath(DB_NAME))
@@ -283,27 +281,46 @@ def make_option(val: str):
 
 
 def make_time_dropdown(label: str, value: str, options_list: list, on_change=None, expand: bool = True, width=None):
+    try:
+        sig_params = inspect.signature(ft.Dropdown.__init__).parameters
+    except Exception:
+        sig_params = {}
+
     kwargs = {
         "label": label,
         "value": value,
         "options": [make_option(o) for o in options_list],
-        "dense": True,
-        "text_size": 13,
-        "icon_size": 16,
-        "content_padding": make_padding(left=6, top=6, right=6, bottom=6),
     }
+
+    if "dense" in sig_params:
+        kwargs["dense"] = True
+    if "text_size" in sig_params:
+        kwargs["text_size"] = 13
+    if "icon_size" in sig_params:
+        kwargs["icon_size"] = 16
+    if "content_padding" in sig_params:
+        kwargs["content_padding"] = make_padding(left=6, top=6, right=6, bottom=6)
+
     if on_change is not None:
-        kwargs["on_change"] = on_change
+        if "on_select" in sig_params:
+            kwargs["on_select"] = on_change
+        elif "on_change" in sig_params:
+            kwargs["on_change"] = on_change
+
     if width is not None:
         kwargs["width"] = width
     elif expand:
         kwargs["expand"] = True
-    try:
-        return ft.Dropdown(**kwargs)
-    except TypeError:
-        kwargs.pop("icon_size", None)
-        kwargs.pop("content_padding", None)
-        return ft.Dropdown(**kwargs)
+
+    dd = ft.Dropdown(**kwargs)
+
+    if on_change is not None and "on_select" not in sig_params and "on_change" not in sig_params:
+        if hasattr(dd, "on_select"):
+            dd.on_select = on_change
+        elif hasattr(dd, "on_change"):
+            dd.on_change = on_change
+
+    return dd
 
 
 def make_btn(label: str, bgcolor=None, color=None, on_click=None, width=None, expand=None):
@@ -349,6 +366,34 @@ def main(page: ft.Page):
     HOURS = [f"{i:02d}" for i in range(1, 13)]
     MINUTES = [f"{i:02d}" for i in range(0, 60)]
     PERIODS = ["AM", "PM"]
+
+    # تهيئة خدمات Flet 1.x (الحافظة + فتح الروابط الخارجية + مشاركة الملفات)
+    clipboard_service = None
+    if hasattr(ft, "Clipboard"):
+        try:
+            clipboard_service = ft.Clipboard()
+            if hasattr(page, "services") and clipboard_service not in page.services:
+                page.services.append(clipboard_service)
+        except Exception:
+            clipboard_service = None
+
+    url_launcher_service = None
+    if hasattr(ft, "UrlLauncher"):
+        try:
+            url_launcher_service = ft.UrlLauncher()
+            if hasattr(page, "services") and url_launcher_service not in page.services:
+                page.services.append(url_launcher_service)
+        except Exception:
+            url_launcher_service = None
+
+    share_service = None
+    if hasattr(ft, "Share"):
+        try:
+            share_service = ft.Share()
+            if hasattr(page, "services") and share_service not in page.services:
+                page.services.append(share_service)
+        except Exception:
+            share_service = None
 
     def show_msg(text: str, is_error: bool = False):
         sb = ft.SnackBar(
@@ -419,39 +464,81 @@ def main(page: ft.Page):
         )
         open_dialog(dp)
 
-    def copy_to_clipboard(text: str):
-        copied = False
+    async def async_set_clipboard(text: str) -> bool:
         try:
-            if hasattr(ft, "Clipboard"):
-                cb = ft.Clipboard()
-                if hasattr(page, "services") and cb not in page.services:
-                    page.services.append(cb)
-                res = cb.set(text)
-                if hasattr(res, "__await__"):
-                    page.run_task(lambda: res)
-                copied = True
+            if clipboard_service is not None and hasattr(clipboard_service, "set"):
+                res = clipboard_service.set(text)
+                if inspect.isawaitable(res):
+                    await res
+                return True
             elif hasattr(page, "set_clipboard"):
                 res = page.set_clipboard(text)
-                if hasattr(res, "__await__"):
-                    page.run_task(lambda: res)
-                copied = True
+                if inspect.isawaitable(res):
+                    await res
+                return True
         except Exception:
-            copied = False
+            pass
 
-        if not copied:
+        try:
+            import tkinter as tk
+            r = tk.Tk()
+            r.withdraw()
+            r.clipboard_clear()
+            r.clipboard_append(text)
+            r.update()
+            r.destroy()
+            return True
+        except Exception:
+            return False
+
+    def copy_to_clipboard(text: str):
+        if hasattr(page, "run_task"):
+            async def _copy_job():
+                await async_set_clipboard(text)
+            page.run_task(_copy_job)
+
+    async def async_launch_external_url(url: str) -> bool:
+        if url_launcher_service is not None and hasattr(url_launcher_service, "launch_url"):
             try:
-                import tkinter as tk
-                r = tk.Tk()
-                r.withdraw()
-                r.clipboard_clear()
-                r.clipboard_append(text)
-                r.update()
-                r.destroy()
+                sig_params = inspect.signature(url_launcher_service.launch_url).parameters
+            except Exception:
+                sig_params = {}
+
+            kwargs = {}
+            if "mode" in sig_params and hasattr(ft, "LaunchMode"):
+                ext_mode = getattr(ft.LaunchMode, "EXTERNAL_APPLICATION", None)
+                if ext_mode is not None:
+                    kwargs["mode"] = ext_mode
+
+            try:
+                res = url_launcher_service.launch_url(url, **kwargs)
+                if inspect.isawaitable(res):
+                    out = await res
+                    return True if out is None else bool(out)
+                return True
+            except Exception:
+                # محاولة ثانية بدون معامل mode
+                try:
+                    res = url_launcher_service.launch_url(url)
+                    if inspect.isawaitable(res):
+                        out = await res
+                        return True if out is None else bool(out)
+                    return True
+                except Exception:
+                    pass
+
+        if hasattr(page, "launch_url"):
+            try:
+                res = page.launch_url(url)
+                if inspect.isawaitable(res):
+                    await res
+                return True
             except Exception:
                 pass
 
+        return False
+
     def send_whatsapp_message(phone: str, message: str):
-        copy_to_clipboard(message)
         wa_phone = format_whatsapp_phone(phone)
         encoded_text = quote(message)
         if wa_phone:
@@ -459,14 +546,77 @@ def main(page: ft.Page):
         else:
             wa_url = f"https://wa.me/?text={encoded_text}"
 
-        try:
-            if hasattr(page, "launch_url"):
-                res = page.launch_url(wa_url)
-                if hasattr(res, "__await__"):
-                    page.run_task(lambda: res)
-            show_msg("تم فتح واتساب (وتم نسخ الرسالة للحافظة احتياطياً)")
-        except Exception:
-            show_msg("تم نسخ الرسالة للحافظة، يمكنك لصقها في واتساب")
+        async def _send_wa_job():
+            copied = await async_set_clipboard(message)
+            launched = await async_launch_external_url(wa_url)
+            if launched:
+                show_msg("جاري فتح واتساب..." + (" (تم نسخ الرسالة أيضاً)" if copied else ""))
+            else:
+                if copied:
+                    show_msg("تم نسخ الرسالة للحافظة، افتح واتساب والصقها مباشرة")
+                else:
+                    show_msg("تعذر فتح واتساب تلقائياً، استخدم زر (نسخ) ثم الصق في واتساب", is_error=True)
+
+        if hasattr(page, "run_task"):
+            page.run_task(_send_wa_job)
+        else:
+            show_msg("تعذر تنفيذ العملية في هذا الإصدار", is_error=True)
+
+    def share_file_to_whatsapp(filepath: str, caption_text: str = ""):
+        if not filepath or not os.path.isfile(filepath):
+            show_msg("ملف السجل غير موجود للمشاركة", is_error=True)
+            return
+
+        if share_service is not None and hasattr(share_service, "share_files"):
+            async def _run_share():
+                try:
+                    file_arg = filepath
+                    if hasattr(ft, "ShareFile"):
+                        try:
+                            sf_params = inspect.signature(ft.ShareFile.__init__).parameters
+                            sf_kwargs = {}
+                            if "path" in sf_params:
+                                sf_kwargs["path"] = filepath
+                            elif "src" in sf_params:
+                                sf_kwargs["src"] = filepath
+                            if "mime_type" in sf_params:
+                                sf_kwargs["mime_type"] = XLSX_MIME
+                            if "name" in sf_params:
+                                sf_kwargs["name"] = os.path.basename(filepath)
+                            file_arg = ft.ShareFile(**sf_kwargs) if sf_kwargs else ft.ShareFile(filepath)
+                        except Exception:
+                            file_arg = filepath
+
+                    method_params = inspect.signature(share_service.share_files).parameters
+                    call_kwargs = {}
+                    if "text" in method_params and caption_text:
+                        call_kwargs["text"] = caption_text
+                    if "subject" in method_params:
+                        call_kwargs["subject"] = f"سجل {NURSERY_NAME}"
+
+                    res = share_service.share_files([file_arg], **call_kwargs)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as err:
+                    show_msg(f"تم حفظ الملف في: {filepath} | تعذر فتح المشاركة: {err}", is_error=True)
+
+            if hasattr(page, "run_task"):
+                page.run_task(_run_share)
+                return
+
+        if hasattr(page, "share"):
+            async def _fallback_share():
+                try:
+                    res = page.share(filepath)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            if hasattr(page, "run_task"):
+                page.run_task(_fallback_share)
+                return
+
+        show_msg(f"تم حفظ الملف في: {filepath} (افتح واتساب وأرفقه من مجلد التنزيلات)")
 
     # -------------------- ترويسة اسم الحضانة --------------------
     app_header = ft.Container(
@@ -1105,6 +1255,7 @@ def main(page: ft.Page):
                     ],
                 ),
             ),
+            ft.Container(height=16),
         ],
     )
 
@@ -1421,11 +1572,7 @@ def main(page: ft.Page):
     def whatsapp_single_record(rec):
         send_whatsapp_message(rec[2], build_receipt_text(rec))
 
-    def copy_all_filtered(e):
-        rows = fetch_filtered_logs()
-        if not rows:
-            show_msg("لا توجد سجلات لنسخها في هذه الفترة", is_error=True)
-            return
+    def build_filtered_summary_text(rows: list) -> str:
         name_q = (search_name_field.value or "").strip()
         title_filter = f" - الطفل: {name_q}" if name_q else ""
         lines = [
@@ -1450,15 +1597,17 @@ def main(page: ft.Page):
             )
         lines.append("")
         lines.append(f"💰 الإجمالي الكلي: {round(grand_total, 2)}")
-        copy_to_clipboard("\n".join(lines))
-        show_msg("تم نسخ جميع السجلات المعروضة إلى الحافظة")
+        return "\n".join(lines)
 
-    def export_to_excel(e):
+    def copy_all_filtered(e):
         rows = fetch_filtered_logs()
         if not rows:
-            show_msg("لا توجد سجلات لتصديرها في المدة المحددة", is_error=True)
+            show_msg("لا توجد سجلات لنسخها في هذه الفترة", is_error=True)
             return
+        copy_to_clipboard(build_filtered_summary_text(rows))
+        show_msg("تم نسخ جميع السجلات المعروضة إلى الحافظة")
 
+    def build_and_save_excel(rows: list) -> str:
         wb = Workbook()
         ws = wb.active
         ws.title = "سجل حضانة بيت الخالة"
@@ -1521,8 +1670,65 @@ def main(page: ft.Page):
         f_str = (from_date_field.value or "all").strip()
         t_str = (to_date_field.value or "all").strip()
         filename = f"beit_alkhala_log_{f_str}_to_{t_str}.xlsx"
-        filepath = save_workbook_safely(wb, filename)
-        show_msg(f"تم التصدير إلى Excel بنجاح: {filepath}")
+        return save_workbook_safely(wb, filename)
+
+    def show_export_options_dialog(filepath: str, summary_msg: str):
+        export_dlg = ft.AlertDialog(
+            title=ft.Text("📊 تم تصدير ملف السجل بنجاح", weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    ft.Text("تم حفظ ملف Excel في المسار:", size=13, weight=ft.FontWeight.W_600),
+                    ft.Container(
+                        bgcolor="#F1F8E9",
+                        padding=8,
+                        border_radius=8,
+                        content=ft.Text(filepath, size=12, color="#2E7D32"),
+                    ),
+                    ft.Text("هل تريد إرسال السجل مباشرة إلى واتساب؟", size=14, weight=ft.FontWeight.W_600),
+                    make_btn(
+                        "💬 إرسال ملف Excel إلى واتساب",
+                        bgcolor="#25D366",
+                        color="white",
+                        on_click=lambda e: (
+                            close_dialog(export_dlg),
+                            share_file_to_whatsapp(filepath, f"📊 سجل {NURSERY_NAME}"),
+                        ),
+                    ),
+                    make_outlined_btn(
+                        "📝 إرسال الملخص النصي إلى واتساب",
+                        on_click=lambda e: (
+                            close_dialog(export_dlg),
+                            send_whatsapp_message("", summary_msg),
+                        ),
+                    ),
+                ],
+            ),
+            actions=[
+                make_text_btn("إغلاق", on_click=lambda e: close_dialog(export_dlg)),
+            ],
+        )
+        open_dialog(export_dlg)
+
+    def export_to_excel(e, send_directly_whatsapp: bool = False):
+        rows = fetch_filtered_logs()
+        if not rows:
+            show_msg("لا توجد سجلات لتصديرها في المدة المحددة", is_error=True)
+            return
+
+        try:
+            filepath = build_and_save_excel(rows)
+        except Exception as err:
+            show_msg(f"تعذر تصدير ملف Excel: {err}", is_error=True)
+            return
+
+        summary_msg = build_filtered_summary_text(rows)
+        if send_directly_whatsapp:
+            show_msg(f"تم حفظ الملف وجاري فتح المشاركة لواتساب: {os.path.basename(filepath)}")
+            share_file_to_whatsapp(filepath, f"📊 سجل {NURSERY_NAME}")
+        else:
+            show_export_options_dialog(filepath, summary_msg)
 
     def set_filter_today(e):
         today_s = date.today().strftime("%Y-%m-%d")
@@ -1687,8 +1893,20 @@ def main(page: ft.Page):
                         ),
                         ft.Row(
                             wrap=True,
+                            spacing=6,
                             controls=[
-                                make_btn("📊 تصدير Excel", bgcolor="#2E7D32", color="white", on_click=export_to_excel),
+                                make_btn(
+                                    "📊 تصدير Excel",
+                                    bgcolor="#2E7D32",
+                                    color="white",
+                                    on_click=lambda e: export_to_excel(e, send_directly_whatsapp=False),
+                                ),
+                                make_btn(
+                                    "💬 تصدير وإرسال واتساب",
+                                    bgcolor="#25D366",
+                                    color="white",
+                                    on_click=lambda e: export_to_excel(e, send_directly_whatsapp=True),
+                                ),
                                 make_outlined_btn("📋 نسخ السجل المعروض", on_click=copy_all_filtered),
                             ],
                         ),
@@ -1697,10 +1915,21 @@ def main(page: ft.Page):
             ),
             summary_text,
             logs_list_col,
+            ft.Container(height=16),
         ],
     )
 
-    # -------------------- شريط التنقل العلوي --------------------
+    # -------------------- شريط التنقل العلوي الثابت + منطقة التمرير السفلية --------------------
+    scrollable_body = ft.Column(
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+        spacing=12,
+        controls=[
+            home_view,
+            logs_view,
+        ],
+    )
+
     def switch_tab(tab_name: str):
         if tab_name == "home":
             home_view.visible = True
@@ -1719,6 +1948,17 @@ def main(page: ft.Page):
             btn_home.bgcolor = "#E0E0E0"
             btn_home.color = "black"
             refresh_logs_list()
+
+        if hasattr(scrollable_body, "scroll_to") and hasattr(page, "run_task"):
+            async def _scroll_top():
+                try:
+                    res = scrollable_body.scroll_to(offset=0)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            page.run_task(_scroll_top)
+
         page.update()
 
     btn_home = make_btn(
@@ -1736,31 +1976,29 @@ def main(page: ft.Page):
         on_click=lambda e: switch_tab("logs"),
     )
 
-    main_scrollable_content = ft.Container(
-        padding=make_padding(left=12, top=10, right=12, bottom=16),
+    main_layout = ft.Container(
+        expand=True,
+        padding=make_padding(left=12, top=10, right=12, bottom=0),
         content=ft.Column(
-            scroll=ft.ScrollMode.AUTO,
             expand=True,
-            spacing=12,
+            spacing=10,
             controls=[
                 app_header,
                 ft.Row([btn_home, btn_logs]),
-                home_view,
-                logs_view,
+                scrollable_body,
             ],
         ),
     )
 
     safe_area_cls = getattr(ft, "SafeArea", None)
     if safe_area_cls:
-        page.add(safe_area_cls(content=main_scrollable_content, expand=True))
+        page.add(safe_area_cls(content=main_layout, expand=True))
     else:
-        main_scrollable_content.padding = make_padding(left=12, top=36, right=12, bottom=16)
-        page.add(main_scrollable_content)
+        main_layout.padding = make_padding(left=12, top=36, right=12, bottom=0)
+        page.add(main_layout)
 
     refresh_active_list()
 
-    # تحديث تلقائي للعداد المباشر كل 30 ثانية أثناء فتح الشاشة الرئيسية
     async def auto_refresh_timer():
         while True:
             await asyncio.sleep(30)
