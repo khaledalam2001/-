@@ -517,7 +517,6 @@ def main(page: ft.Page):
                     return True if out is None else bool(out)
                 return True
             except Exception:
-                # محاولة ثانية بدون معامل mode
                 try:
                     res = url_launcher_service.launch_url(url)
                     if inspect.isawaitable(res):
@@ -790,14 +789,28 @@ def main(page: ft.Page):
         )
         open_dialog(edit_dlg)
 
-    def delete_active_child(active_id: int, child_name: str):
-        conn = sqlite3.connect(DB_NAME)
-        cur = conn.cursor()
-        cur.execute("DELETE FROM active_children WHERE id = ?", (active_id,))
-        conn.commit()
-        conn.close()
-        refresh_active_list()
-        show_msg(f"تم حذف ({child_name}) من المتواجدين")
+    def confirm_delete_active_child(active_id: int, child_name: str):
+        def do_delete(e):
+            close_dialog(confirm_dlg)
+            conn = sqlite3.connect(DB_NAME)
+            cur = conn.cursor()
+            cur.execute("DELETE FROM active_children WHERE id = ?", (active_id,))
+            conn.commit()
+            conn.close()
+            refresh_active_list()
+            show_msg(f"تم حذف ({child_name}) من المتواجدين")
+
+        confirm_dlg = ft.AlertDialog(
+            title=ft.Text("⚠️ تأكيد الحذف", weight=ft.FontWeight.BOLD, color="#D32F2F"),
+            content=ft.Text(
+                f"هل أنت متأكد من حذف الطفل ({child_name}) من قائمة المتواجدين حالياً؟\nلن يتم احتساب أي تكلفة له."
+            ),
+            actions=[
+                make_text_btn("إلغاء", on_click=lambda e: close_dialog(confirm_dlg)),
+                make_btn("نعم، احذف", bgcolor="#D32F2F", color="white", on_click=do_delete),
+            ],
+        )
+        open_dialog(confirm_dlg)
 
     def open_checkout_dialog(
         active_id: int,
@@ -1049,7 +1062,7 @@ def main(page: ft.Page):
                             ),
                             make_text_btn(
                                 "🗑️ حذف",
-                                on_click=lambda e, i=aid, n=name: delete_active_child(i, n),
+                                on_click=lambda e, i=aid, n=name: confirm_delete_active_child(i, n),
                             ),
                         ],
                     ),
@@ -1522,16 +1535,36 @@ def main(page: ft.Page):
         )
         open_dialog(edit_dlg)
 
-    def delete_log_record(rec_id: int):
-        conn = sqlite3.connect(DB_NAME)
-        cur = conn.cursor()
-        cur.execute("DELETE FROM logs WHERE id = ?", (rec_id,))
-        conn.commit()
-        conn.close()
-        refresh_logs_list()
-        show_msg("تم حذف السجل")
+    def confirm_delete_log_record(rec):
+        rec_id = rec[0]
+        name = rec[1]
+        d_str = rec[3]
+        cost = rec[12]
 
-    def build_receipt_text(rec) -> str:
+        def do_delete(e):
+            close_dialog(confirm_dlg)
+            conn = sqlite3.connect(DB_NAME)
+            cur = conn.cursor()
+            cur.execute("DELETE FROM logs WHERE id = ?", (rec_id,))
+            conn.commit()
+            conn.close()
+            refresh_logs_list()
+            show_msg(f"تم حذف سجل ({name}) بنجاح")
+
+        confirm_dlg = ft.AlertDialog(
+            title=ft.Text("⚠️ تأكيد حذف السجل", weight=ft.FontWeight.BOLD, color="#D32F2F"),
+            content=ft.Text(
+                f"هل أنت متأكد من حذف سجل الطفل ({name}) بتاريخ {d_str} (الإجمالي: {cost})؟\n"
+                "لا يمكن التراجع عن هذه الخطوة بعد الحذف."
+            ),
+            actions=[
+                make_text_btn("إلغاء", on_click=lambda e: close_dialog(confirm_dlg)),
+                make_btn("نعم، احذف", bgcolor="#D32F2F", color="white", on_click=do_delete),
+            ],
+        )
+        open_dialog(confirm_dlg)
+
+    def build_receipt_text(rec, for_whatsapp: bool = False) -> str:
         (
             _,
             name,
@@ -1552,10 +1585,11 @@ def main(page: ft.Page):
             f"الطفل: {name}",
             f"التاريخ: {d_str}",
             f"الدخول: {c_in} | الخروج: {c_out}",
-            f"المدة الفعلية: {format_duration_ar(actual_mins)}",
-            f"مدة المحاسبة: {format_duration_ar(billed_mins)}",
-            f"تكلفة الساعة: {rate}",
         ]
+        if not for_whatsapp:
+            lines.append(f"المدة الفعلية: {format_duration_ar(actual_mins)}")
+        lines.append(f"مدة المحاسبة: {format_duration_ar(billed_mins)}")
+        lines.append(f"تكلفة الساعة: {rate}")
         if extra_amt > 0:
             lines.append(f"إضافات: +{extra_amt}")
         if disc_amt > 0:
@@ -1566,13 +1600,13 @@ def main(page: ft.Page):
         return "\n".join(lines)
 
     def copy_single_record(rec):
-        copy_to_clipboard(build_receipt_text(rec))
+        copy_to_clipboard(build_receipt_text(rec, for_whatsapp=False))
         show_msg(f"تم نسخ فاتورة ({rec[1]}) إلى الحافظة")
 
     def whatsapp_single_record(rec):
-        send_whatsapp_message(rec[2], build_receipt_text(rec))
+        send_whatsapp_message(rec[2], build_receipt_text(rec, for_whatsapp=True))
 
-    def build_filtered_summary_text(rows: list) -> str:
+    def build_filtered_summary_text(rows: list, for_whatsapp: bool = False) -> str:
         name_q = (search_name_field.value or "").strip()
         title_filter = f" - الطفل: {name_q}" if name_q else ""
         lines = [
@@ -1590,9 +1624,13 @@ def main(page: ft.Page):
                 extras_part += f" | خصم: -{disc_amt}"
             if notes:
                 extras_part += f" ({notes})"
+            if for_whatsapp:
+                duration_part = f"مدة المحاسبة: {format_duration_ar(billed_mins)}"
+            else:
+                duration_part = f"المدة: {format_duration_ar(actual_mins)} (محاسبة: {format_duration_ar(billed_mins)})"
             lines.append(
                 f"- {name} | {d_str} | دخول: {c_in} - خروج: {c_out} | "
-                f"المدة: {format_duration_ar(actual_mins)} (محاسبة: {format_duration_ar(billed_mins)}) | "
+                f"{duration_part} | "
                 f"سعر الساعة: {rate}{extras_part} | الإجمالي: {cost}"
             )
         lines.append("")
@@ -1604,7 +1642,7 @@ def main(page: ft.Page):
         if not rows:
             show_msg("لا توجد سجلات لنسخها في هذه الفترة", is_error=True)
             return
-        copy_to_clipboard(build_filtered_summary_text(rows))
+        copy_to_clipboard(build_filtered_summary_text(rows, for_whatsapp=False))
         show_msg("تم نسخ جميع السجلات المعروضة إلى الحافظة")
 
     def build_and_save_excel(rows: list) -> str:
@@ -1672,7 +1710,7 @@ def main(page: ft.Page):
         filename = f"beit_alkhala_log_{f_str}_to_{t_str}.xlsx"
         return save_workbook_safely(wb, filename)
 
-    def show_export_options_dialog(filepath: str, summary_msg: str):
+    def show_export_options_dialog(filepath: str, whatsapp_summary_msg: str):
         export_dlg = ft.AlertDialog(
             title=ft.Text("📊 تم تصدير ملف السجل بنجاح", weight=ft.FontWeight.BOLD),
             content=ft.Column(
@@ -1700,7 +1738,7 @@ def main(page: ft.Page):
                         "📝 إرسال الملخص النصي إلى واتساب",
                         on_click=lambda e: (
                             close_dialog(export_dlg),
-                            send_whatsapp_message("", summary_msg),
+                            send_whatsapp_message("", whatsapp_summary_msg),
                         ),
                     ),
                 ],
@@ -1723,12 +1761,12 @@ def main(page: ft.Page):
             show_msg(f"تعذر تصدير ملف Excel: {err}", is_error=True)
             return
 
-        summary_msg = build_filtered_summary_text(rows)
+        whatsapp_summary_msg = build_filtered_summary_text(rows, for_whatsapp=True)
         if send_directly_whatsapp:
             show_msg(f"تم حفظ الملف وجاري فتح المشاركة لواتساب: {os.path.basename(filepath)}")
             share_file_to_whatsapp(filepath, f"📊 سجل {NURSERY_NAME}")
         else:
-            show_export_options_dialog(filepath, summary_msg)
+            show_export_options_dialog(filepath, whatsapp_summary_msg)
 
     def set_filter_today(e):
         today_s = date.today().strftime("%Y-%m-%d")
@@ -1835,7 +1873,7 @@ def main(page: ft.Page):
                             ),
                             make_outlined_btn("✏️ تعديل", on_click=lambda e, rec=r: open_edit_log_dialog(rec)),
                             make_outlined_btn("📋 نسخ", on_click=lambda e, rec=r: copy_single_record(rec)),
-                            make_text_btn("🗑️ حذف", on_click=lambda e, i=rec_id: delete_log_record(i)),
+                            make_text_btn("🗑️ حذف", on_click=lambda e, rec=r: confirm_delete_log_record(rec)),
                         ],
                     ),
                 ])
