@@ -4,7 +4,7 @@ import math
 import os
 import re
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from urllib.parse import quote
 import flet as ft
 from openpyxl import Workbook
@@ -67,10 +67,20 @@ def init_db():
             duration_minutes INTEGER NOT NULL,
             billed_minutes INTEGER,
             hourly_rate REAL NOT NULL,
+            offer_name TEXT DEFAULT '',
             extra_amount REAL DEFAULT 0.0,
             discount_amount REAL DEFAULT 0.0,
             notes TEXT DEFAULT '',
             total_cost REAL NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS offers (
+            offer_key TEXT PRIMARY KEY,
+            offer_name TEXT NOT NULL,
+            hours_val REAL DEFAULT 3.0,
+            price_val REAL DEFAULT 0.0,
+            is_active INTEGER DEFAULT 0
         )
     """)
 
@@ -78,11 +88,27 @@ def init_db():
     ensure_column(cur, "active_children", "parent_phone", "TEXT DEFAULT ''")
     ensure_column(cur, "logs", "parent_phone", "TEXT DEFAULT ''")
     ensure_column(cur, "logs", "billed_minutes", "INTEGER")
+    ensure_column(cur, "logs", "offer_name", "TEXT DEFAULT ''")
     ensure_column(cur, "logs", "extra_amount", "REAL DEFAULT 0.0")
     ensure_column(cur, "logs", "discount_amount", "REAL DEFAULT 0.0")
     ensure_column(cur, "logs", "notes", "TEXT DEFAULT ''")
 
-    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('default_rate', '50.0')")
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('default_rate', '70.0')")
+
+    # تهيئة العروض الخمسة الافتراضية
+    default_offers = [
+        ("more_than", "عرض الساعات", 3.0, 60.0, 0),
+        ("package", "باكج التوفير", 3.0, 180.0, 0),
+        ("daily", "اليومي", 0.0, 0.0, 0),
+        ("weekly", "الأسبوعي", 6.0, 0.0, 0),
+        ("monthly", "الشهري", 30.0, 0.0, 0),
+    ]
+    for o_key, o_name, o_hrs, o_price, o_act in default_offers:
+        cur.execute("""
+            INSERT OR IGNORE INTO offers (offer_key, offer_name, hours_val, price_val, is_active)
+            VALUES (?, ?, ?, ?, ?)
+        """, (o_key, o_name, o_hrs, o_price, o_act))
+
     conn.commit()
     conn.close()
 
@@ -93,13 +119,54 @@ def get_default_rate() -> float:
     cur.execute("SELECT value FROM settings WHERE key = 'default_rate'")
     row = cur.fetchone()
     conn.close()
-    return float(row[0]) if row else 50.0
+    return float(row[0]) if row else 70.0
 
 
 def set_default_rate(rate: float):
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("UPDATE settings SET value = ? WHERE key = 'default_rate'", (str(rate),))
+    conn.commit()
+    conn.close()
+
+
+def get_all_offers() -> dict:
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT offer_key, offer_name, hours_val, price_val, is_active FROM offers")
+    rows = cur.fetchall()
+    conn.close()
+    result = {}
+    for k, name, hrs, price, active in rows:
+        result[k] = {
+            "offer_key": k,
+            "offer_name": name or "",
+            "hours_val": float(hrs or 0.0),
+            "price_val": float(price or 0.0),
+            "is_active": int(active or 0),
+        }
+    return result
+
+
+def get_active_offers_list() -> list:
+    order = ["more_than", "package", "daily", "weekly", "monthly"]
+    offers_map = get_all_offers()
+    active_list = []
+    for k in order:
+        item = offers_map.get(k)
+        if item and item["is_active"] == 1 and item["offer_name"].strip():
+            active_list.append(item)
+    return active_list
+
+
+def save_offer_row(offer_key: str, offer_name: str, hours_val: float, price_val: float, is_active: int):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE offers
+        SET offer_name = ?, hours_val = ?, price_val = ?, is_active = ?
+        WHERE offer_key = ?
+    """, (offer_name.strip(), hours_val, price_val, int(is_active), offer_key))
     conn.commit()
     conn.close()
 
@@ -121,6 +188,63 @@ def round_up_to_half_hour(minutes: int) -> int:
     return int(math.ceil(minutes / 30.0) * 30)
 
 
+def get_offer_validity_note(offer_key: str, date_str: str) -> str:
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    if offer_key == "weekly":
+        end_dt = dt + timedelta(days=5)  # 6 أيام شاملة يوم الدخول
+        return f"اشتراك أسبوعي (6 أيام) من {dt.strftime('%Y-%m-%d')} إلى {end_dt.strftime('%Y-%m-%d')}"
+    elif offer_key == "monthly":
+        start_m = dt.replace(day=1)
+        last_day = 28 if dt.month == 2 else 30
+        end_m = dt.replace(day=last_day)
+        return f"اشتراك شهري من {start_m.strftime('%Y-%m-%d')} ينتهي {end_m.strftime('%Y-%m-%d')}"
+    return ""
+
+
+def find_existing_active_subscription(child_name: str, date_str: str):
+    """التحقق مما إذا كان للطفل اشتراك أسبوعي (6 أيام) أو شهري (يوم 1 إلى 30 من نفس الشهر) مسجل مسبقاً."""
+    name_clean = (child_name or "").strip()
+    if not name_clean:
+        return None
+    try:
+        cur_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+    offers_map = get_all_offers()
+    weekly_name = offers_map.get("weekly", {}).get("offer_name", "الأسبوعي").strip()
+    monthly_name = offers_map.get("monthly", {}).get("offer_name", "الشهري").strip()
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT date_str, offer_name, total_cost
+        FROM logs
+        WHERE child_name = ? AND offer_name != '' AND total_cost > 0
+        ORDER BY date_str DESC, id DESC
+    """, (name_clean,))
+    rows = cur.fetchall()
+    conn.close()
+
+    for log_date_s, off_name, cost in rows:
+        try:
+            log_dt = datetime.strptime(log_date_s, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if off_name == weekly_name:
+            end_dt = log_dt + timedelta(days=5)
+            if log_dt <= cur_dt <= end_dt:
+                return f"لديه اشتراك ({off_name}) مسجل بتاريخ {log_date_s} وساري حتى {end_dt.strftime('%Y-%m-%d')}"
+        if off_name == monthly_name:
+            if log_dt.year == cur_dt.year and log_dt.month == cur_dt.month and 1 <= cur_dt.day <= 30:
+                last_day = 28 if cur_dt.month == 2 else 30
+                return f"لديه اشتراك ({off_name}) مسجل بتاريخ {log_date_s} وساري حتى {cur_dt.replace(day=last_day).strftime('%Y-%m-%d')}"
+    return None
+
+
 def calculate_duration_and_cost(
     date_str: str,
     check_in: str,
@@ -128,17 +252,63 @@ def calculate_duration_and_cost(
     hourly_rate: float,
     extra_amount: float = 0.0,
     discount_amount: float = 0.0,
+    offer: dict = None,
+    is_prepaid_sub: bool = False,
 ):
     start_dt = datetime.strptime(f"{date_str} {check_in}", "%Y-%m-%d %I:%M %p")
     end_dt = datetime.strptime(f"{date_str} {check_out}", "%Y-%m-%d %I:%M %p")
     diff_seconds = (end_dt - start_dt).total_seconds()
     if diff_seconds <= 0:
         raise ValueError("وقت الخروج يجب أن يكون بعد وقت الدخول (تأكد من AM و PM)")
+
     actual_minutes = int(diff_seconds // 60)
     billed_minutes = round_up_to_half_hour(actual_minutes)
-    time_cost = round((billed_minutes / 60.0) * hourly_rate, 2)
-    total_cost = round(max(0.0, time_cost + extra_amount - discount_amount), 2)
-    return actual_minutes, billed_minutes, time_cost, total_cost
+    billed_hours = billed_minutes / 60.0
+
+    offer_desc = ""
+    if is_prepaid_sub:
+        base_cost = 0.0
+        offer_desc = "حضور ضمن اشتراك ساري مدفوع مسبقاً (0)"
+    elif not offer:
+        base_cost = round(billed_hours * hourly_rate, 2)
+    else:
+        okey = offer["offer_key"]
+        oname = offer["offer_name"]
+        ohours = float(offer.get("hours_val", 0.0))
+        oprice = float(offer.get("price_val", 0.0))
+
+        if okey == "more_than":
+            # العرض الأول: أكثر من X ساعات -> إذا جلس X ساعات أو أكثر تحسب كل الساعات بسعر العرض، وإلا بالسعر الأساسي
+            if ohours > 0 and billed_hours >= ohours:
+                base_cost = round(billed_hours * oprice, 2)
+                offer_desc = f"تطبيق ({oname}): {billed_hours:g} ساعة × {oprice}"
+            else:
+                base_cost = round(billed_hours * hourly_rate, 2)
+                offer_desc = f"لم يصل لشرط ({oname}: {ohours:g} س) — حُسب بالسعر العادي ({hourly_rate})"
+        elif okey == "package":
+            # العرض الثاني: باكج X ساعات بسعر Y -> الزيادة تحسب بقيمة ساعة الباكج (Y / X)
+            if ohours > 0:
+                pkg_unit_rate = oprice / ohours
+                if billed_hours <= ohours:
+                    base_cost = round(oprice, 2)
+                    offer_desc = f"تطبيق ({oname}): باقة {ohours:g} ساعة = {oprice}"
+                else:
+                    extra_hrs = billed_hours - ohours
+                    base_cost = round(oprice + (extra_hrs * pkg_unit_rate), 2)
+                    offer_desc = f"تطبيق ({oname}): {oprice} + {extra_hrs:g} س إضافية × {round(pkg_unit_rate, 2)}"
+            else:
+                base_cost = round(oprice, 2)
+                offer_desc = f"تطبيق ({oname}): {oprice}"
+        elif okey in ("daily", "weekly", "monthly"):
+            # العروض الثابتة: اليومي / الأسبوعي / الشهري -> تلغي حساب الساعات ويكون المبلغ ثابتاً
+            base_cost = round(oprice, 2)
+            validity = get_offer_validity_note(okey, date_str)
+            offer_desc = f"تطبيق ({oname}): سعر ثابت {oprice}" + (f" | {validity}" if validity else "")
+        else:
+            base_cost = round(billed_hours * hourly_rate, 2)
+
+    total_cost = round(max(0.0, base_cost + extra_amount - discount_amount), 2)
+    return actual_minutes, billed_minutes, base_cost, total_cost, offer_desc
 
 
 def compute_live_elapsed(date_str: str, check_in: str, hourly_rate: float):
@@ -280,7 +450,7 @@ def make_option(val: str):
     return ft.dropdown.Option(val)
 
 
-def make_time_dropdown(label: str, value: str, options_list: list, on_change=None, expand: bool = True, width=None):
+def make_dropdown(label: str, value: str, options_list: list, on_change=None, expand: bool = True, width=None):
     try:
         sig_params = inspect.signature(ft.Dropdown.__init__).parameters
     except Exception:
@@ -321,6 +491,21 @@ def make_time_dropdown(label: str, value: str, options_list: list, on_change=Non
             dd.on_change = on_change
 
     return dd
+
+
+def make_switch(value: bool = False, on_change=None):
+    try:
+        sig_params = inspect.signature(ft.Switch.__init__).parameters
+    except Exception:
+        sig_params = {}
+
+    kwargs = {"value": bool(value)}
+    if on_change is not None and "on_change" in sig_params:
+        kwargs["on_change"] = on_change
+    sw = ft.Switch(**kwargs)
+    if on_change is not None and "on_change" not in sig_params and hasattr(sw, "on_change"):
+        sw.on_change = on_change
+    return sw
 
 
 def make_btn(label: str, bgcolor=None, color=None, on_click=None, width=None, expand=None):
@@ -366,6 +551,7 @@ def main(page: ft.Page):
     HOURS = [f"{i:02d}" for i in range(1, 13)]
     MINUTES = [f"{i:02d}" for i in range(0, 60)]
     PERIODS = ["AM", "PM"]
+    OFFER_HOURS_CHOICES = ["1", "1.5", "2", "2.5", "3", "3.5", "4", "4.5", "5", "6", "7", "8", "9", "10", "12"]
 
     # تهيئة خدمات Flet 1.x (الحافظة + فتح الروابط الخارجية + مشاركة الملفات)
     clipboard_service = None
@@ -670,9 +856,9 @@ def main(page: ft.Page):
         dense=True,
         on_click=lambda e: open_date_picker(checkin_date_field),
     )
-    in_hour_dd = make_time_dropdown("ساعة", h_now, HOURS, expand=True)
-    in_min_dd = make_time_dropdown("دقيقة", m_now, MINUTES, expand=True)
-    in_period_dd = make_time_dropdown("AM/PM", p_now, PERIODS, expand=True)
+    in_hour_dd = make_dropdown("ساعة", h_now, HOURS, expand=True)
+    in_min_dd = make_dropdown("دقيقة", m_now, MINUTES, expand=True)
+    in_period_dd = make_dropdown("AM/PM", p_now, PERIODS, expand=True)
 
     def set_current_checkin_time(e=None, do_update: bool = True):
         h, m, p = get_now_12h_parts()
@@ -717,9 +903,9 @@ def main(page: ft.Page):
             dense=True,
         )
 
-        e_in_h = make_time_dropdown("ساعة", ih, HOURS, expand=True)
-        e_in_m = make_time_dropdown("دقيقة", im, MINUTES, expand=True)
-        e_in_p = make_time_dropdown("AM/PM", ip, PERIODS, expand=True)
+        e_in_h = make_dropdown("ساعة", ih, HOURS, expand=True)
+        e_in_m = make_dropdown("دقيقة", im, MINUTES, expand=True)
+        e_in_p = make_dropdown("AM/PM", ip, PERIODS, expand=True)
 
         def set_edit_now(e):
             nh, nm, np = get_now_12h_parts()
@@ -823,6 +1009,26 @@ def main(page: ft.Page):
         ch_h, ch_m, ch_p = get_now_12h_parts()
         preview_text = ft.Text("", size=13, weight=ft.FontWeight.W_600, color="#2E7D32")
 
+        # جلب العروض المفعلة فقط وعرض أسمائها فقط في القائمة
+        active_offers = get_active_offers_list()
+        offers_by_name = {o["offer_name"]: o for o in active_offers}
+
+        NO_OFFER_LABEL = "بدون عرض (حساب عادي)"
+        PREPAID_SUB_LABEL = "اشتراك ساري مدفوع مسبقاً (0)"
+
+        offer_options = [NO_OFFER_LABEL] + [o["offer_name"] for o in active_offers]
+        existing_sub_msg = find_existing_active_subscription(child_name, date_str)
+        if existing_sub_msg:
+            offer_options.append(PREPAID_SUB_LABEL)
+
+        def get_selected_offer_and_sub():
+            sel = (offer_dd.value or NO_OFFER_LABEL).strip()
+            if sel == PREPAID_SUB_LABEL:
+                return None, True, PREPAID_SUB_LABEL
+            if sel in offers_by_name:
+                return offers_by_name[sel], False, sel
+            return None, False, ""
+
         def parse_extra_discount():
             ex_raw = (extra_field.value or "0").strip()
             di_raw = (discount_field.value or "0").strip()
@@ -836,14 +1042,17 @@ def main(page: ft.Page):
             check_out_str = f"{out_h_dd.value}:{out_m_dd.value} {out_p_dd.value}"
             try:
                 ex_val, di_val = parse_extra_discount()
-                a_mins, b_mins, time_cost, t_cost = calculate_duration_and_cost(
-                    date_str, check_in, check_out_str, hourly_rate, ex_val, di_val
+                sel_offer, is_prepaid, _ = get_selected_offer_and_sub()
+                a_mins, b_mins, base_cost, t_cost, off_desc = calculate_duration_and_cost(
+                    date_str, check_in, check_out_str, hourly_rate, ex_val, di_val, sel_offer, is_prepaid
                 )
                 lines = [
                     f"المدة الفعلية: {format_duration_ar(a_mins)}",
                     f"مدة المحاسبة (لأقرب نصف ساعة): {format_duration_ar(b_mins)}",
-                    f"تكلفة الوقت: {time_cost}",
                 ]
+                if off_desc:
+                    lines.append(f"🎁 {off_desc}")
+                lines.append(f"تكلفة الحساب الأساسي: {base_cost}")
                 if ex_val > 0:
                     lines.append(f"➕ إضافات: +{ex_val}")
                 if di_val > 0:
@@ -857,9 +1066,17 @@ def main(page: ft.Page):
             if e is not None:
                 page.update()
 
-        out_h_dd = make_time_dropdown("ساعة", ch_h, HOURS, on_change=update_checkout_preview, expand=True)
-        out_m_dd = make_time_dropdown("دقيقة", ch_m, MINUTES, on_change=update_checkout_preview, expand=True)
-        out_p_dd = make_time_dropdown("AM/PM", ch_p, PERIODS, on_change=update_checkout_preview, expand=True)
+        offer_dd = make_dropdown(
+            "🎁 اختيار العرض",
+            NO_OFFER_LABEL,
+            offer_options,
+            on_change=update_checkout_preview,
+            expand=True,
+        )
+
+        out_h_dd = make_dropdown("ساعة", ch_h, HOURS, on_change=update_checkout_preview, expand=True)
+        out_m_dd = make_dropdown("دقيقة", ch_m, MINUTES, on_change=update_checkout_preview, expand=True)
+        out_p_dd = make_dropdown("AM/PM", ch_p, PERIODS, on_change=update_checkout_preview, expand=True)
 
         extra_field = ft.TextField(
             label="إضافات (وجبة / نشاط)",
@@ -898,22 +1115,28 @@ def main(page: ft.Page):
             note_str = (notes_field.value or "").strip()
             try:
                 ex_val, di_val = parse_extra_discount()
-                actual_mins, billed_mins, _, total_cost = calculate_duration_and_cost(
-                    date_str, check_in, check_out_str, hourly_rate, ex_val, di_val
+                sel_offer, is_prepaid, applied_offer_name = get_selected_offer_and_sub()
+                actual_mins, billed_mins, _, total_cost, _ = calculate_duration_and_cost(
+                    date_str, check_in, check_out_str, hourly_rate, ex_val, di_val, sel_offer, is_prepaid
                 )
             except ValueError as err:
                 show_msg(str(err), is_error=True)
                 return
+
+            if sel_offer and sel_offer["offer_key"] in ("weekly", "monthly"):
+                v_note = get_offer_validity_note(sel_offer["offer_key"], date_str)
+                if v_note and v_note not in note_str:
+                    note_str = f"{note_str} | {v_note}" if note_str else v_note
 
             conn = sqlite3.connect(DB_NAME)
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO logs (
                     child_name, parent_phone, date_str, check_in, check_out,
-                    duration_minutes, billed_minutes, hourly_rate,
+                    duration_minutes, billed_minutes, hourly_rate, offer_name,
                     extra_amount, discount_amount, notes, total_cost
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 child_name,
                 parent_phone or "",
@@ -923,6 +1146,7 @@ def main(page: ft.Page):
                 actual_mins,
                 billed_mins,
                 hourly_rate,
+                applied_offer_name,
                 ex_val,
                 di_val,
                 note_str,
@@ -934,7 +1158,47 @@ def main(page: ft.Page):
 
             close_dialog(dlg)
             refresh_active_list()
-            show_msg(f"تم تسجيل خروج {child_name} | المحاسبة: {format_duration_ar(billed_mins)} | الإجمالي: {total_cost}")
+            off_msg = f" | العرض: {applied_offer_name}" if applied_offer_name else ""
+            show_msg(
+                f"تم تسجيل خروج {child_name}{off_msg} | المحاسبة: {format_duration_ar(billed_mins)} | الإجمالي: {total_cost}"
+            )
+
+        dlg_controls = [
+            ft.Text(f"التاريخ: {date_str} | الدخول: {check_in}"),
+            ft.Text(f"تكلفة الساعة الأساسية: {hourly_rate}", color="#1976D2", weight=ft.FontWeight.W_600),
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.Text("وقت الخروج:", weight=ft.FontWeight.W_600),
+                    make_outlined_btn("🕒 الآن", on_click=set_checkout_now),
+                ],
+            ),
+            ft.Row(spacing=6, controls=[out_h_dd, out_m_dd, out_p_dd]),
+        ]
+
+        if existing_sub_msg:
+            dlg_controls.append(
+                ft.Container(
+                    bgcolor="#E3F2FD",
+                    padding=8,
+                    border_radius=8,
+                    content=ft.Text(f"ℹ️ {existing_sub_msg}", size=12, color="#0D47A1", weight=ft.FontWeight.W_600),
+                )
+            )
+
+        if len(offer_options) > 1:
+            dlg_controls.append(offer_dd)
+
+        dlg_controls.extend([
+            ft.Row(spacing=6, controls=[extra_field, discount_field]),
+            notes_field,
+            ft.Container(
+                bgcolor="#F1F8E9",
+                padding=8,
+                border_radius=8,
+                content=preview_text,
+            ),
+        ])
 
         dlg = ft.AlertDialog(
             title=ft.Text(f"تسجيل خروج: {child_name}", weight=ft.FontWeight.BOLD),
@@ -942,26 +1206,7 @@ def main(page: ft.Page):
                 tight=True,
                 scroll=ft.ScrollMode.AUTO,
                 spacing=8,
-                controls=[
-                    ft.Text(f"التاريخ: {date_str} | الدخول: {check_in}"),
-                    ft.Text(f"تكلفة الساعة: {hourly_rate}", color="#1976D2", weight=ft.FontWeight.W_600),
-                    ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        controls=[
-                            ft.Text("وقت الخروج:", weight=ft.FontWeight.W_600),
-                            make_outlined_btn("🕒 الآن", on_click=set_checkout_now),
-                        ],
-                    ),
-                    ft.Row(spacing=6, controls=[out_h_dd, out_m_dd, out_p_dd]),
-                    ft.Row(spacing=6, controls=[extra_field, discount_field]),
-                    notes_field,
-                    ft.Container(
-                        bgcolor="#F1F8E9",
-                        padding=8,
-                        border_radius=8,
-                        content=preview_text,
-                    ),
-                ],
+                controls=dlg_controls,
             ),
             actions=[
                 make_text_btn("إلغاء", on_click=lambda e: close_dialog(dlg)),
@@ -1123,6 +1368,7 @@ def main(page: ft.Page):
         try:
             restore_db_from_file(file_path)
             rate_field.value = str(get_default_rate())
+            load_offers_into_ui(do_update=False)
             refresh_active_list()
             refresh_logs_list()
             show_msg("تمت استعادة النسخة الاحتياطية وجميع السجلات بنجاح!")
@@ -1332,7 +1578,7 @@ def main(page: ft.Page):
         cur = conn.cursor()
         cur.execute(f"""
             SELECT id, child_name, parent_phone, date_str, check_in, check_out,
-                   duration_minutes, billed_minutes, hourly_rate,
+                   duration_minutes, billed_minutes, hourly_rate, offer_name,
                    extra_amount, discount_amount, notes, total_cost
             FROM logs
             {where_clause}
@@ -1353,6 +1599,7 @@ def main(page: ft.Page):
                 actual_mins,
                 billed_mins,
                 rate,
+                off_name,
                 extra_amt,
                 disc_amt,
                 notes,
@@ -1363,6 +1610,7 @@ def main(page: ft.Page):
             extra_amt = float(extra_amt or 0.0)
             disc_amt = float(disc_amt or 0.0)
             phone = phone or ""
+            off_name = off_name or ""
             notes = notes or ""
             normalized.append((
                 rec_id,
@@ -1374,6 +1622,7 @@ def main(page: ft.Page):
                 actual_mins,
                 billed_mins,
                 rate,
+                off_name,
                 extra_amt,
                 disc_amt,
                 notes,
@@ -1392,6 +1641,7 @@ def main(page: ft.Page):
             actual_mins,
             billed_mins,
             rate,
+            off_name,
             extra_amt,
             disc_amt,
             notes,
@@ -1441,13 +1691,22 @@ def main(page: ft.Page):
             dense=True,
         )
 
-        e_in_h = make_time_dropdown("ساعة", ih, HOURS, expand=True)
-        e_in_m = make_time_dropdown("دقيقة", im, MINUTES, expand=True)
-        e_in_p = make_time_dropdown("AM/PM", ip, PERIODS, expand=True)
+        active_offers = get_active_offers_list()
+        offers_by_name = {o["offer_name"]: o for o in active_offers}
+        NO_OFFER_LABEL = "بدون عرض (حساب عادي)"
+        edit_offer_opts = [NO_OFFER_LABEL] + [o["offer_name"] for o in active_offers]
+        if off_name and off_name not in edit_offer_opts:
+            edit_offer_opts.append(off_name)
+        initial_off_val = off_name if off_name else NO_OFFER_LABEL
+        edit_offer_dd = make_dropdown("🎁 العرض", initial_off_val, edit_offer_opts, expand=True)
 
-        e_out_h = make_time_dropdown("ساعة", oh, HOURS, expand=True)
-        e_out_m = make_time_dropdown("دقيقة", om, MINUTES, expand=True)
-        e_out_p = make_time_dropdown("AM/PM", op, PERIODS, expand=True)
+        e_in_h = make_dropdown("ساعة", ih, HOURS, expand=True)
+        e_in_m = make_dropdown("دقيقة", im, MINUTES, expand=True)
+        e_in_p = make_dropdown("AM/PM", ip, PERIODS, expand=True)
+
+        e_out_h = make_dropdown("ساعة", oh, HOURS, expand=True)
+        e_out_m = make_dropdown("دقيقة", om, MINUTES, expand=True)
+        e_out_p = make_dropdown("AM/PM", op, PERIODS, expand=True)
 
         def save_edit(e):
             new_name = (edit_name.value or "").strip()
@@ -1466,8 +1725,14 @@ def main(page: ft.Page):
                     raise ValueError("المبالغ لا يمكن أن تكون سالبة")
                 new_in = f"{e_in_h.value}:{e_in_m.value} {e_in_p.value}"
                 new_out = f"{e_out_h.value}:{e_out_m.value} {e_out_p.value}"
-                new_actual_mins, new_billed_mins, _, new_cost = calculate_duration_and_cost(
-                    new_date, new_in, new_out, new_rate, new_extra, new_discount
+
+                sel_off_label = (edit_offer_dd.value or NO_OFFER_LABEL).strip()
+                new_off_name = "" if sel_off_label == NO_OFFER_LABEL else sel_off_label
+                sel_off_obj = offers_by_name.get(new_off_name)
+                is_prepaid = "مدفوع مسبقاً" in new_off_name
+
+                new_actual_mins, new_billed_mins, _, new_cost, _ = calculate_duration_and_cost(
+                    new_date, new_in, new_out, new_rate, new_extra, new_discount, sel_off_obj, is_prepaid
                 )
             except ValueError as err:
                 show_msg(f"خطأ في البيانات: {err}", is_error=True)
@@ -1478,7 +1743,7 @@ def main(page: ft.Page):
             cur.execute("""
                 UPDATE logs
                 SET child_name = ?, parent_phone = ?, date_str = ?, check_in = ?, check_out = ?,
-                    duration_minutes = ?, billed_minutes = ?, hourly_rate = ?,
+                    duration_minutes = ?, billed_minutes = ?, hourly_rate = ?, offer_name = ?,
                     extra_amount = ?, discount_amount = ?, notes = ?, total_cost = ?
                 WHERE id = ?
             """, (
@@ -1490,6 +1755,7 @@ def main(page: ft.Page):
                 new_actual_mins,
                 new_billed_mins,
                 new_rate,
+                new_off_name,
                 new_extra,
                 new_discount,
                 new_notes,
@@ -1523,6 +1789,7 @@ def main(page: ft.Page):
                     ft.Row(spacing=6, controls=[e_in_h, e_in_m, e_in_p]),
                     ft.Text("وقت الخروج:", weight=ft.FontWeight.W_600),
                     ft.Row(spacing=6, controls=[e_out_h, e_out_m, e_out_p]),
+                    edit_offer_dd,
                     edit_rate,
                     ft.Row(spacing=6, controls=[edit_extra, edit_discount]),
                     edit_notes,
@@ -1539,7 +1806,7 @@ def main(page: ft.Page):
         rec_id = rec[0]
         name = rec[1]
         d_str = rec[3]
-        cost = rec[12]
+        cost = rec[13]
 
         def do_delete(e):
             close_dialog(confirm_dlg)
@@ -1575,6 +1842,7 @@ def main(page: ft.Page):
             actual_mins,
             billed_mins,
             rate,
+            off_name,
             extra_amt,
             disc_amt,
             notes,
@@ -1589,7 +1857,10 @@ def main(page: ft.Page):
         if not for_whatsapp:
             lines.append(f"المدة الفعلية: {format_duration_ar(actual_mins)}")
         lines.append(f"مدة المحاسبة: {format_duration_ar(billed_mins)}")
-        lines.append(f"تكلفة الساعة: {rate}")
+        if off_name:
+            lines.append(f"العرض: {off_name}")
+        else:
+            lines.append(f"تكلفة الساعة: {rate}")
         if extra_amt > 0:
             lines.append(f"إضافات: +{extra_amt}")
         if disc_amt > 0:
@@ -1615,9 +1886,11 @@ def main(page: ft.Page):
         ]
         grand_total = 0.0
         for r in rows:
-            _, name, _, d_str, c_in, c_out, actual_mins, billed_mins, rate, extra_amt, disc_amt, notes, cost = r
+            _, name, _, d_str, c_in, c_out, actual_mins, billed_mins, rate, off_name, extra_amt, disc_amt, notes, cost = r
             grand_total += cost
             extras_part = ""
+            if off_name:
+                extras_part += f" | العرض: {off_name}"
             if extra_amt > 0:
                 extras_part += f" | إضافات: +{extra_amt}"
             if disc_amt > 0:
@@ -1651,7 +1924,7 @@ def main(page: ft.Page):
         ws.title = "سجل حضانة بيت الخالة"
         ws.views.sheetView[0].rightToLeft = True
 
-        ws.merge_cells("A1:M1")
+        ws.merge_cells("A1:N1")
         title_cell = ws.cell(row=1, column=1, value=f"سجل {NURSERY_NAME}")
         title_cell.font = Font(bold=True, size=14, color="1565C0")
         title_cell.alignment = Alignment(horizontal="center")
@@ -1666,6 +1939,7 @@ def main(page: ft.Page):
             "المدة الفعلية",
             "مدة المحاسبة",
             "تكلفة الساعة",
+            "العرض",
             "إضافات",
             "خصم",
             "ملاحظات",
@@ -1683,7 +1957,7 @@ def main(page: ft.Page):
 
         total_sum = 0.0
         for idx, r in enumerate(rows, start=1):
-            _, name, phone, d_str, c_in, c_out, actual_mins, billed_mins, rate, extra_amt, disc_amt, notes, cost = r
+            _, name, phone, d_str, c_in, c_out, actual_mins, billed_mins, rate, off_name, extra_amt, disc_amt, notes, cost = r
             total_sum += cost
             ws.append([
                 idx,
@@ -1695,6 +1969,7 @@ def main(page: ft.Page):
                 format_duration_ar(actual_mins),
                 format_duration_ar(billed_mins),
                 rate,
+                off_name,
                 extra_amt,
                 disc_amt,
                 notes,
@@ -1702,8 +1977,8 @@ def main(page: ft.Page):
             ])
 
         sum_row_idx = len(rows) + 3
-        ws.cell(row=sum_row_idx, column=12, value="الإجمالي الكلي:").font = Font(bold=True)
-        ws.cell(row=sum_row_idx, column=13, value=round(total_sum, 2)).font = Font(bold=True)
+        ws.cell(row=sum_row_idx, column=13, value="الإجمالي الكلي:").font = Font(bold=True)
+        ws.cell(row=sum_row_idx, column=14, value=round(total_sum, 2)).font = Font(bold=True)
 
         f_str = (from_date_field.value or "all").strip()
         t_str = (to_date_field.value or "all").strip()
@@ -1783,7 +2058,7 @@ def main(page: ft.Page):
     def refresh_logs_list(e=None):
         logs_list_col.controls.clear()
         rows = fetch_filtered_logs()
-        total_revenue = sum(r[12] for r in rows)
+        total_revenue = sum(r[13] for r in rows)
         total_billed_hrs = round(sum(r[7] for r in rows) / 60.0, 2)
         summary_text.value = (
             f"السجلات: {len(rows)}  |  ساعات المحاسبة: {total_billed_hrs} س  |  الإجمالي: {round(total_revenue, 2)}"
@@ -1803,6 +2078,7 @@ def main(page: ft.Page):
                     actual_mins,
                     billed_mins,
                     rate,
+                    off_name,
                     extra_amt,
                     disc_amt,
                     notes,
@@ -1839,6 +2115,11 @@ def main(page: ft.Page):
                         ],
                     ),
                 ])
+
+                if off_name:
+                    card_controls.append(
+                        ft.Text(f"🎁 العرض: {off_name}", size=13, weight=ft.FontWeight.BOLD, color="#7B1FA2")
+                    )
 
                 if extra_amt > 0 or disc_amt > 0 or notes:
                     extra_parts = []
@@ -1957,6 +2238,217 @@ def main(page: ft.Page):
         ],
     )
 
+    # -------------------- عناصر شاشة العروض (بسيطة ومباشرة) --------------------
+    def format_num_for_field(val: float) -> str:
+        if val == 0:
+            return ""
+        return f"{val:g}"
+
+    def format_hours_choice(val: float) -> str:
+        s = f"{val:g}"
+        return s if s in OFFER_HOURS_CHOICES else "3"
+
+    # العرض الأول: اسم العرض | أكثر من [عدد الساعات] | سعر الساعة [السعر]
+    off1_name = ft.TextField(label="اسم العرض", value="عرض الساعات", expand=True, dense=True)
+    off1_hours = make_dropdown("الساعات", "3", OFFER_HOURS_CHOICES, width=95)
+    off1_price = ft.TextField(label="السعر", value="60", keyboard_type=ft.KeyboardType.NUMBER, width=95, dense=True)
+    off1_switch = make_switch(False)
+
+    # العرض الثاني: اسم العرض | باكج [عدد الساعات] | السعر الإجمالي [السعر]
+    off2_name = ft.TextField(label="اسم العرض", value="باكج التوفير", expand=True, dense=True)
+    off2_hours = make_dropdown("الساعات", "3", OFFER_HOURS_CHOICES, width=95)
+    off2_price = ft.TextField(label="الإجمالي", value="180", keyboard_type=ft.KeyboardType.NUMBER, width=95, dense=True)
+    off2_switch = make_switch(False)
+
+    # العرض الثالث: اليومي + خانة السعر الثابت
+    off3_name = ft.TextField(label="اسم العرض", value="اليومي", expand=True, dense=True)
+    off3_price = ft.TextField(label="السعر الثابت", value="", hint_text="مثال: 350", keyboard_type=ft.KeyboardType.NUMBER, width=115, dense=True)
+    off3_switch = make_switch(False)
+
+    # العرض الرابع: الأسبوعي (6 أيام) + خانة السعر الثابت
+    off4_name = ft.TextField(label="اسم العرض", value="الأسبوعي", expand=True, dense=True)
+    off4_price = ft.TextField(label="سعر 6 أيام", value="", hint_text="المبلغ", keyboard_type=ft.KeyboardType.NUMBER, width=115, dense=True)
+    off4_switch = make_switch(False)
+
+    # العرض الخامس: الشهري (من يوم 1 إلى يوم 30 من نفس الشهر) + خانة السعر الثابت
+    off5_name = ft.TextField(label="اسم العرض", value="الشهري", expand=True, dense=True)
+    off5_price = ft.TextField(label="سعر الشهر", value="", hint_text="المبلغ", keyboard_type=ft.KeyboardType.NUMBER, width=115, dense=True)
+    off5_switch = make_switch(False)
+
+    def load_offers_into_ui(do_update: bool = True):
+        omap = get_all_offers()
+
+        o1 = omap.get("more_than", {})
+        off1_name.value = o1.get("offer_name") or "عرض الساعات"
+        off1_hours.value = format_hours_choice(o1.get("hours_val", 3.0))
+        off1_price.value = format_num_for_field(o1.get("price_val", 60.0))
+        off1_switch.value = bool(o1.get("is_active", 0))
+
+        o2 = omap.get("package", {})
+        off2_name.value = o2.get("offer_name") or "باكج التوفير"
+        off2_hours.value = format_hours_choice(o2.get("hours_val", 3.0))
+        off2_price.value = format_num_for_field(o2.get("price_val", 180.0))
+        off2_switch.value = bool(o2.get("is_active", 0))
+
+        o3 = omap.get("daily", {})
+        off3_name.value = o3.get("offer_name") or "اليومي"
+        off3_price.value = format_num_for_field(o3.get("price_val", 0.0))
+        off3_switch.value = bool(o3.get("is_active", 0))
+
+        o4 = omap.get("weekly", {})
+        off4_name.value = o4.get("offer_name") or "الأسبوعي"
+        off4_price.value = format_num_for_field(o4.get("price_val", 0.0))
+        off4_switch.value = bool(o4.get("is_active", 0))
+
+        o5 = omap.get("monthly", {})
+        off5_name.value = o5.get("offer_name") or "الشهري"
+        off5_price.value = format_num_for_field(o5.get("price_val", 0.0))
+        off5_switch.value = bool(o5.get("is_active", 0))
+
+        if do_update:
+            page.update()
+
+    def parse_offer_price(raw_val: str, label_name: str, is_enabled: bool) -> float:
+        txt = (raw_val or "").strip()
+        if not txt:
+            if is_enabled:
+                raise ValueError(f"يرجى إدخال السعر لـ ({label_name}) قبل تفعيله")
+            return 0.0
+        val = float(txt)
+        if val < 0:
+            raise ValueError(f"السعر لا يمكن أن يكون سالباً في ({label_name})")
+        if is_enabled and val == 0:
+            raise ValueError(f"يرجى إدخال سعر أكبر من صفر لـ ({label_name})")
+        return val
+
+    def save_all_offers_click(e=None):
+        try:
+            n1 = (off1_name.value or "").strip() or "عرض الساعات"
+            h1 = float(off1_hours.value or "3")
+            p1 = parse_offer_price(off1_price.value, n1, bool(off1_switch.value))
+
+            n2 = (off2_name.value or "").strip() or "باكج التوفير"
+            h2 = float(off2_hours.value or "3")
+            p2 = parse_offer_price(off2_price.value, n2, bool(off2_switch.value))
+
+            n3 = (off3_name.value or "").strip() or "اليومي"
+            p3 = parse_offer_price(off3_price.value, n3, bool(off3_switch.value))
+
+            n4 = (off4_name.value or "").strip() or "الأسبوعي"
+            p4 = parse_offer_price(off4_price.value, n4, bool(off4_switch.value))
+
+            n5 = (off5_name.value or "").strip() or "الشهري"
+            p5 = parse_offer_price(off5_price.value, n5, bool(off5_switch.value))
+
+            save_offer_row("more_than", n1, h1, p1, 1 if off1_switch.value else 0)
+            save_offer_row("package", n2, h2, p2, 1 if off2_switch.value else 0)
+            save_offer_row("daily", n3, 0.0, p3, 1 if off3_switch.value else 0)
+            save_offer_row("weekly", n4, 6.0, p4, 1 if off4_switch.value else 0)
+            save_offer_row("monthly", n5, 30.0, p5, 1 if off5_switch.value else 0)
+
+            show_msg("تم حفظ إعدادات العروض وتفعيلها بنجاح ✅")
+        except ValueError as err:
+            show_msg(str(err), is_error=True)
+
+    # ربط مفاتيح التفعيل/الإيقاف بالحفظ التلقائي المباشر
+    off1_switch.on_change = save_all_offers_click
+    off2_switch.on_change = save_all_offers_click
+    off3_switch.on_change = save_all_offers_click
+    off4_switch.on_change = save_all_offers_click
+    off5_switch.on_change = save_all_offers_click
+
+    def make_offer_card(title_badge: str, controls_list: list):
+        return ft.Container(
+            bgcolor="white",
+            padding=12,
+            border_radius=10,
+            border=make_border(1, "#CFD8DC"),
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Text(title_badge, size=14, weight=ft.FontWeight.BOLD, color="#1565C0"),
+                    *controls_list,
+                ],
+            ),
+        )
+
+    offers_view = ft.Column(
+        visible=False,
+        spacing=12,
+        controls=[
+            make_offer_card(
+                "1️⃣ العرض الأول (خصم بعد عدد ساعات)",
+                [
+                    ft.Row(spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[off1_name, off1_switch]),
+                    ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text("أكثر من", size=13, weight=ft.FontWeight.W_600),
+                            off1_hours,
+                            ft.Text("سعر الساعة", size=13, weight=ft.FontWeight.W_600),
+                            off1_price,
+                        ],
+                    ),
+                ],
+            ),
+            make_offer_card(
+                "2️⃣ العرض الثاني (باكج ساعات)",
+                [
+                    ft.Row(spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[off2_name, off2_switch]),
+                    ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text("باكج", size=13, weight=ft.FontWeight.W_600),
+                            off2_hours,
+                            ft.Text("السعر الإجمالي", size=13, weight=ft.FontWeight.W_600),
+                            off2_price,
+                        ],
+                    ),
+                ],
+            ),
+            make_offer_card(
+                "3️⃣ العرض الثالث (اليومي - سعر ثابت)",
+                [
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[off3_name, off3_price, off3_switch],
+                    ),
+                ],
+            ),
+            make_offer_card(
+                "4️⃣ العرض الرابع (الأسبوعي - لمدة 6 أيام)",
+                [
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[off4_name, off4_price, off4_switch],
+                    ),
+                ],
+            ),
+            make_offer_card(
+                "5️⃣ العرض الخامس (الشهري - من يوم 1 إلى 30)",
+                [
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[off5_name, off5_price, off5_switch],
+                    ),
+                ],
+            ),
+            make_btn(
+                "💾 حفظ العروض",
+                bgcolor="#2E7D32",
+                color="white",
+                width=260,
+                on_click=save_all_offers_click,
+            ),
+            ft.Container(height=16),
+        ],
+    )
+
     # -------------------- شريط التنقل العلوي الثابت + منطقة التمرير السفلية --------------------
     scrollable_body = ft.Column(
         scroll=ft.ScrollMode.AUTO,
@@ -1965,27 +2457,31 @@ def main(page: ft.Page):
         controls=[
             home_view,
             logs_view,
+            offers_view,
         ],
     )
 
     def switch_tab(tab_name: str):
+        home_view.visible = (tab_name == "home")
+        logs_view.visible = (tab_name == "logs")
+        offers_view.visible = (tab_name == "offers")
+
+        btn_home.bgcolor = "#1976D2" if tab_name == "home" else "#E0E0E0"
+        btn_home.color = "white" if tab_name == "home" else "black"
+
+        btn_logs.bgcolor = "#1976D2" if tab_name == "logs" else "#E0E0E0"
+        btn_logs.color = "white" if tab_name == "logs" else "black"
+
+        btn_offers.bgcolor = "#1976D2" if tab_name == "offers" else "#E0E0E0"
+        btn_offers.color = "white" if tab_name == "offers" else "black"
+
         if tab_name == "home":
-            home_view.visible = True
-            logs_view.visible = False
-            btn_home.bgcolor = "#1976D2"
-            btn_home.color = "white"
-            btn_logs.bgcolor = "#E0E0E0"
-            btn_logs.color = "black"
             set_current_checkin_time(do_update=False)
             refresh_active_list()
-        else:
-            home_view.visible = False
-            logs_view.visible = True
-            btn_logs.bgcolor = "#1976D2"
-            btn_logs.color = "white"
-            btn_home.bgcolor = "#E0E0E0"
-            btn_home.color = "black"
+        elif tab_name == "logs":
             refresh_logs_list()
+        elif tab_name == "offers":
+            load_offers_into_ui(do_update=False)
 
         if hasattr(scrollable_body, "scroll_to") and hasattr(page, "run_task"):
             async def _scroll_top():
@@ -2000,18 +2496,25 @@ def main(page: ft.Page):
         page.update()
 
     btn_home = make_btn(
-        "🏠 الشاشة الرئيسية",
+        "🏠 الرئيسية",
         bgcolor="#1976D2",
         color="white",
         expand=True,
         on_click=lambda e: switch_tab("home"),
     )
     btn_logs = make_btn(
-        "📋 شاشة السجل",
+        "📋 السجل",
         bgcolor="#E0E0E0",
         color="black",
         expand=True,
         on_click=lambda e: switch_tab("logs"),
+    )
+    btn_offers = make_btn(
+        "🎁 العروض",
+        bgcolor="#E0E0E0",
+        color="black",
+        expand=True,
+        on_click=lambda e: switch_tab("offers"),
     )
 
     main_layout = ft.Container(
@@ -2022,7 +2525,7 @@ def main(page: ft.Page):
             spacing=10,
             controls=[
                 app_header,
-                ft.Row([btn_home, btn_logs]),
+                ft.Row(spacing=6, controls=[btn_home, btn_logs, btn_offers]),
                 scrollable_body,
             ],
         ),
@@ -2035,6 +2538,7 @@ def main(page: ft.Page):
         main_layout.padding = make_padding(left=12, top=36, right=12, bottom=0)
         page.add(main_layout)
 
+    load_offers_into_ui(do_update=False)
     refresh_active_list()
 
     async def auto_refresh_timer():
